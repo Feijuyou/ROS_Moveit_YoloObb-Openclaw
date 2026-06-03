@@ -3,12 +3,9 @@ from moveit_configs_utils import MoveItConfigsBuilder
 from ament_index_python.packages import get_package_share_directory
 from launch_ros. actions import Node
 from launch import LaunchDescription
-from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
-from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.actions import RegisterEventHandler, SetEnvironmentVariable
+from launch.actions import SetEnvironmentVariable
 import os
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from pathlib import Path
 from launch.substitutions import LaunchConfiguration
 
@@ -31,9 +28,14 @@ def generate_launch_description():
     )
     
 
-    # Set gazebo sim resource path
+    # Skip online model database (servers are EOL)
+    gazebo_model_database = SetEnvironmentVariable(
+        name='GAZEBO_MODEL_DATABASE_URI',
+        value='')
+
+    # Set gazebo resource path
     gazebo_resource_path = SetEnvironmentVariable(
-        name='GZ_SIM_RESOURCE_PATH',
+        name='GAZEBO_MODEL_PATH',
         value=[
             os.path.join(arm_robot_sim_path, 'worlds'), ':' +
             str(Path(robot_description_path).parent.resolve())
@@ -46,30 +48,36 @@ def generate_launch_description():
                 .robot_description_semantic('config/panda.srdf').to_moveit_configs()
     )
 
-    #启动Gazebo
-    # gazebo_node = IncludeLaunchDescription(
-    #     PythonLaunchDescriptionSource([get_package_share_directory('ros_gz_sim') + '/launch/gz_sim.launch.py'
-    #     ]),
-    #     launch_arguments=[('gz_args', 'empty.sdf -r --physics-engine gz-physics-bullet-featherstone-plugin')]
-    # )
-    gazebo_node = IncludeLaunchDescription(
-                PythonLaunchDescriptionSource([os.path.join(get_package_share_directory('ros_gz_sim'), 'launch'), '/gz_sim.launch.py']),
-                launch_arguments=[
-                    ('gz_args', [LaunchConfiguration('world'),
-                                 '.sdf',
-                                 ' -v 4',
-                                 ' -r',
-                                 ' --physics-engine gz-physics-bullet-featherstone-plugin']
-                    )
-                ]
-             )
+    #启动Gazebo Classic
+    world_dir = os.path.join(arm_robot_sim_path, 'worlds')
+    gazebo_node = ExecuteProcess(
+        cmd=['gazebo', '--verbose',
+             '-s', 'libgazebo_ros_init.so',
+             '-s', 'libgazebo_ros_factory.so',
+             [world_dir, '/', LaunchConfiguration('world'), '.sdf']],
+        output='screen'
+    )
 
-    #将机械臂添加到Gazebo
-    # robot_to_gazebo_node = Node(
-    #     package='ros_gz_sim',
-    #     executable='create',
-    #     arguments=['-string', moveit_config.robot_description["robot_description"], '-x', '0.0', '-y', '0.0', '-z', '0.0', '-name', 'panda_arm']
-    # )
+    # YOLOv8 OBB inference node
+    yolo_publisher_node = Node(
+        name="yolov8_obb_publisher",
+        package="yolov8_obb",
+        executable="yolov8_obb_publisher.py",
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+
+    # 2D detections → 3D world coordinates
+    detection_to_3d_node = Node(
+        name="detection_to_3d",
+        package="yolov8_obb",
+        executable="detection_to_3d.py",
+        output="screen",
+        parameters=[
+            {"use_sim_time": True},
+            {"table_height": 1.05},
+        ],
+    )
 
     moveit_py_node = Node(
         name="moveit_py",
@@ -81,35 +89,19 @@ def generate_launch_description():
                     ],
     )
 
+    #将机械臂添加到Gazebo Classic
     robot_to_gazebo_node = Node(
-        package='ros_gz_sim',
-        executable='create',
+        package='gazebo_ros',
+        executable='spawn_entity.py',
         output='screen',
-        arguments=['-string', moveit_config.robot_description["robot_description"],
-                   '-x', '0.05',
+        arguments=['-entity', 'panda_arm',
+                   '-topic', 'robot_description',
+                   '-x', '0.0',
                    '-y', '0.0',
-                   '-z', '1.02',
+                   '-z', '0.0',
                    '-R', '0.0',
                    '-P', '0.0',
-                   '-Y', '0.0',
-                   '-name', 'panda_arm',
-                   '-allow_renaming', 'false'],
-    )
-
-    # CLock Bridge
-    clock_bridge_node = Node(
-        package='ros_gz_bridge',
-        executable='parameter_bridge',
-        arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
-        output='screen'
-    )
-
-    # image Bridge
-    image_bridge_node = Node(
-        package='ros_gz_bridge',
-        executable='parameter_bridge',
-        arguments=['/image_raw@sensor_msgs/msg/Image@gz.msgs.Image'], 
-        output='screen'
+                   '-Y', '0.0'],
     )
 
     #发布机械臂状态
@@ -140,36 +132,20 @@ def generate_launch_description():
         ],
     )
 
-    #ros2_ controller manger 节点
-    ros2_control_node = Node(
-        package= "controller_manager",
-        executable="ros2_control_node",
-        parameters=[packagepath+ '/config/ros2_controllers.yaml',
-                    {'use_sim_time': True}],
-        output= "both",
-    )
-
-
     #启动关节状态发布器，arm组控制器，夹抓控制器
-    # controller_spawner_node = Node(
-    #     package ="controller_manager",
-    #     executable= "spawner",
-    #     arguments= [
-    #         "joint_state_broadcaster","arm_controller"
-    #     ],
-    # )
-
     load_controllers = []
     for controller in [
+        "joint_state_broadcaster",
         "panda_arm_controller",
         "panda_hand_controller",
-        "joint_state_broadcaster",
     ]:
         load_controllers += [
-            ExecuteProcess(
-                cmd=["ros2 run controller_manager spawner {}".format(controller)],
-                shell=True,
-                output="log",
+            Node(
+                package="controller_manager",
+                executable="spawner",
+                arguments=[controller],
+                output="screen",
+                parameters=[{'use_sim_time': True}],
             )
         ]
 
@@ -182,31 +158,20 @@ def generate_launch_description():
                     {'use_sim_time': True}],
     )
 
-    # 静态tf转换：world到panda_link0
-    static_tf = Node( 
-        package="tf2_ros",
-        executable="static_transform_publisher",
-        name="static_transform_publisher",
-        output="log",
-        arguments=["--frame-id", "world", "--child-frame-id", "panda_link0"],
-        parameters=[{"use_sim_time": True},],
-    )
+    # world→panda_link0 transform is provided by the URDF fixed joint (connect_root_and_world)
 
-    
     return LaunchDescription([
+        gazebo_model_database,
         gazebo_resource_path,
         arguments,
         gazebo_node,
         robot_to_gazebo_node,
-        clock_bridge_node,
         robot_desc_node,
         rviz_node,
-        ros2_control_node,
-        # controller_spawner_node,
         move_group_node,
-        image_bridge_node,
         moveit_py_node,
-        static_tf
+        yolo_publisher_node,
+        detection_to_3d_node,
         ] + load_controllers
     )
 

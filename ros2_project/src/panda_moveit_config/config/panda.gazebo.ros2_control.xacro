@@ -6,7 +6,7 @@
             <hardware>
                 <!-- By default, set up controllers for simulation. This won't work on real hardware -->
                 <!-- <plugin>mock_components/GenericSystem</plugin> -->
-                <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+                <plugin>gazebo_ros2_control/GazeboSystem</plugin>
             </hardware>
             <joint name="panda_joint1">
                 <command_interface name="position"/>

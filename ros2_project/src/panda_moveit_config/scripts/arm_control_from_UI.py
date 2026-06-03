@@ -1,141 +1,124 @@
 #!/usr/bin/env python3
 
+import math
 import time
 import threading
 import rclpy
 from rclpy.node import Node
-from rclpy.logging import get_logger
-# set pose goal with PoseStamped message
-from geometry_msgs.msg import PoseStamped
-from std_msgs.msg import Float64MultiArray
-# moveit python library
-from moveit.core.robot_state import RobotState
-from moveit.planning import MoveItPy, MultiPipelinePlanRequestParameters 
-from moveit.core.kinematic_constraints import construct_joint_constraint
+from std_msgs.msg import Int32, String
+from yolov8_msgs.msg import TargetArray3D
+from pymoveit2 import MoveIt2
+from pymoveit2.moveit2_gripper import MoveIt2Gripper
 
-
-def plan_and_execute(
-    robot,
-    planning_component,
-    logger,
-    single_plan_parameters=None,
-    multi_plan_parameters=None,
-    sleep_time=0.0,
-):
-    """Helper function to plan and execute a motion."""
-    # plan to goal
-    logger.info("Planning trajectory")
-    if multi_plan_parameters is not None:
-        plan_result = planning_component.plan(
-            multi_plan_parameters=multi_plan_parameters
-        )
-    elif single_plan_parameters is not None:
-        plan_result = planning_component.plan(
-            single_plan_parameters=single_plan_parameters
-        )
-    else:
-        plan_result = planning_component.plan()
-
-    # execute the plan
-    if plan_result:
-        logger.info("Executing plan")
-        robot_trajectory = plan_result.trajectory
-        robot.execute(robot_trajectory, controllers=[])
-    else:
-        logger.error("Planning failed")
-
-    time.sleep(sleep_time)
 
 class Controller(Node):
 
     def __init__(self):
         super().__init__('commander')
+        self.targets = []
+
         self.subscription = self.create_subscription(
-            Float64MultiArray,
-            '/target_point',
-            self.listener_callback,
-            10)
-        self.subscription
+            TargetArray3D, '/targets', self.targets_callback, 10)
 
-        self.pose_goal = PoseStamped()
-        self.pose_goal.header.frame_id = "panda_link0"
-        # instantiate MoveItPy instance and get planning component
-        self.panda = MoveItPy(node_name="moveit_py")
-        self.arm_planning_component_name = "panda_arm"
-        self.hand_planning_component_name = "panda_hand"
+        self.pick_sub = self.create_subscription(
+            Int32, '/pick_target', self.pick_callback, 10)
 
-        self.panda_arm = self.panda.get_planning_component(self.arm_planning_component_name)
-        self.panda_hand = self.panda.get_planning_component(self.hand_planning_component_name)
-        self.logger = get_logger("moveit_py.pose_goal")
+        self.info_pub = self.create_publisher(String, '/targets_info', 10)
 
-        robot_model = self.panda.get_robot_model()
-        self.robot_state = RobotState(robot_model)
+        self.arm_joint_names = [
+            'panda_joint1', 'panda_joint2', 'panda_joint3',
+            'panda_joint4', 'panda_joint5', 'panda_joint6', 'panda_joint7',
+        ]
 
-        self.height = 0.18
-        self.pick_height = 0.126
-        self.carrying_height = 0.3
-        self.init_angle = -0.3825
+        self.arm = MoveIt2(
+            node=self,
+            joint_names=self.arm_joint_names,
+            base_link_name='panda_link0',
+            end_effector_name='panda_link8',
+            group_name='panda_arm',
+        )
 
-    # function to move a gripper
-    def move_to(self, x, y, z, xo, yo, zo, wo):
+        self.gripper = MoveIt2Gripper(
+            node=self,
+            gripper_joint_names=['panda_finger_joint1', 'panda_finger_joint2'],
+            open_gripper_joint_positions=[0.04, 0.04],
+            closed_gripper_joint_positions=[0.005, 0.005],
+            gripper_group_name='panda_hand',
+            skip_planning=False,
+        )
 
-        self.pose_goal.pose.position.x = x
-        self.pose_goal.pose.position.y = y
-        self.pose_goal.pose.position.z = z
-        self.pose_goal.pose.orientation.x = xo
-        self.pose_goal.pose.orientation.y = yo
-        self.pose_goal.pose.orientation.z = zo
-        self.pose_goal.pose.orientation.w = wo
-        self.panda_arm.set_goal_state(pose_stamped_msg = self.pose_goal, pose_link="panda_link8")
-        plan_and_execute(self.panda, self.panda_arm, self.logger, sleep_time=3.0)
+        self.approach_offset = 0.10
+        self.grasp_offset = 0.01
+        self.carry_offset = 0.20
 
-    # function for a gripper action
-    def gripper_action(self, action):
+        self.get_logger().info('Controller ready.')
 
-        self.panda_hand.set_start_state_to_current_state()
+    def _yaw_to_quat(self, yaw):
+        """Pointing-down orientation rotated by yaw around world Z."""
+        # roll=pi, pitch=0, yaw=yaw  →  quat (cos(y/2), sin(y/2), 0, 0)
+        cy = math.cos(yaw / 2.0)
+        sy = math.sin(yaw / 2.0)
+        return (cy, sy, 0.0, 0.0)
 
-        if action == 'open':
-            joint_values = {"panda_finger_joint1": 0.04}
-        elif action == 'close':
-            joint_values = {"panda_finger_joint1": 0.005}
-        else:
-            self.get_logger().info("no such action")
+    def _move_to(self, x, y, z, yaw):
+        quat = self._yaw_to_quat(yaw)
+        self.get_logger().info(f'Moving to ({x:.3f}, {y:.3f}, {z:.3f})')
+        self.arm.move_to_pose(
+            position=(x, y, z),
+            quat_xyzw=quat,
+            frame_id='panda_link0',
+        )
+        self.arm.wait_until_executed()
 
-        self.robot_state.joint_positions = joint_values
-        joint_constraint = construct_joint_constraint(
-            robot_state = self.robot_state,
-            joint_model_group = self.panda.get_robot_model().get_joint_model_group(self.hand_planning_component_name),
-        )        
-        self.panda_hand.set_goal_state(motion_plan_constraints=[joint_constraint])
-        plan_and_execute(self.panda, self.panda_hand, self.logger, sleep_time=3.0)
+    def targets_callback(self, msg):
+        self.targets = list(msg.targets)
 
-    def listener_callback(self, data):
+        lines = []
+        for i, t in enumerate(self.targets):
+            lines.append(
+                f'{i}: {t.class_name} '
+                f'({t.x:.3f}, {t.y:.3f}, {t.z:.3f}) '
+                f'angle={t.angle:.2f}')
+        info = String()
+        info.data = '\n'.join(lines)
+        self.info_pub.publish(info)
+        self.get_logger().info(f'Received {len(self.targets)} targets:\n{info.data}')
 
-        self.get_logger().info(f"{data}")
+    def pick_callback(self, msg):
+        index = msg.data
+        if index < 0 or index >= len(self.targets):
+            self.get_logger().error(
+                f'Invalid pick index {index}, have {len(self.targets)} targets')
+            return
 
-        self.move_to(data.data[0], data.data[1], self.height, 1.0, self.init_angle + data.data[2], 0.0, 0.0)
+        t = self.targets[index]
+        self._execute_pick(t)
 
-        self.gripper_action("open")
+    def _execute_pick(self, t):
+        approach_z = t.z + self.approach_offset
+        grasp_z = t.z + self.grasp_offset
+        carry_z = t.z + self.carry_offset
 
-        self.move_to(data.data[0], data.data[1], self.pick_height, 1.0, self.init_angle + data.data[2], 0.0, 0.0)
+        self.get_logger().info(
+            f'Picking {t.class_name} at ({t.x:.3f}, {t.y:.3f}, {t.z:.3f})')
 
-        self.gripper_action("close")
+        self._move_to(t.x, t.y, approach_z, t.angle)
+        self.gripper.open()
+        self._move_to(t.x, t.y, grasp_z, t.angle)
+        self.gripper.close()
+        self._move_to(t.x, t.y, carry_z, t.angle)
+        self._move_to(0.3, -0.3, carry_z, t.angle)
+        self.gripper.open()
+        self.get_logger().info('Pick-and-place complete.')
 
-        self.move_to(data.data[0], data.data[1], self.carrying_height, 1.0, self.init_angle + data.data[2], 0.0, 0.0)
-
-        self.move_to(0.3, -0.3, self.carrying_height, 1.0, self.init_angle + data.data[2], 0.0, 0.0)
-
-        self.gripper_action("open")
 
 def main():
-    """"""
     rclpy.init(args=None)
 
     controller = Controller()
 
     executor = rclpy.executors.MultiThreadedExecutor()
     executor.add_node(controller)
-
     executor_thread = threading.Thread(target=executor.spin, daemon=True)
     executor_thread.start()
 
@@ -149,10 +132,6 @@ def main():
     rclpy.shutdown()
     executor_thread.join()
 
+
 if __name__ == '__main__':
-    """"""
     main()
-    
-
-
-

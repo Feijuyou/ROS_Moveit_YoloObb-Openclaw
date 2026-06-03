@@ -35,6 +35,7 @@ install(
   PROGRAMS
   scripts/yolov8_obb_publisher.py
   scripts/yolov8_obb_subscriber.py
+  scripts/detection_to_3d.py
   launch/yolov8_obb.launch.py
   DESTINATION lib/${PROJECT_NAME}
 )
